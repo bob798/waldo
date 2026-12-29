@@ -88,3 +88,4 @@ Superseded and historical ADRs are removed. Missing numbers are intentional.
 - [0089: Publish training provenance across a model's lineage](0089-publish-training-provenance-across-lineage.md)
 - [0090: Default explicit TorchTitan RDMA to verified GPUDirect](0090-torchtitan-gpudirect-default.md)
 - [0091: Size multi-node DDP buckets for large FP32 gradients](0091-size-multinode-ddp-buckets.md)
+- [0092: Seek local PyTorch streams and reuse verified prepared chunks](0092-prepared-stream-resume-and-reuse.md)

@@ -43,6 +43,8 @@ func (backend MLX) Descriptor() Descriptor {
 }
 
 func (backend MLX) Run(ctx context.Context, request Request) (Observation, error) {
+	// The MLX worker consumes records and positions its own input stream.
+	request.PreparedCacheDirectory = ""
 	return runPythonWorker(ctx, "MLX", backend.Python, mlxruntime.WithModel(mlxWorker), request)
 }
 

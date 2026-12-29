@@ -11,6 +11,7 @@
 import ast
 import os
 import unittest
+from types import SimpleNamespace
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 WORKERS = {
@@ -132,30 +133,45 @@ class ResumeProgressAccountingTest(unittest.TestCase):
                 ]
                 one(restart_guards, "replay completion rate-window restart", path)
 
-    def test_exact_prepared_cache_seek_restarts_the_window(self):
+    def test_prepared_seek_and_record_replay(self):
         path = WORKERS["pytorch"]
         tree = parse(path)
         restore = trainer_method(tree, "restore_checkpoint", path)
-        guards = [
-            node
-            for node in ast.walk(restore)
-            if isinstance(node, ast.If)
-            and ast.unparse(node.test) == "self.parallelism.get('data_plane') == 'node-local-cache'"
-            and any(
-                isinstance(child, ast.Assign)
-                and any(ast.unparse(target) == "self.replay_micro_batches" for target in child.targets)
-                and ast.unparse(child.value) == "0"
-                for statement in node.body
-                for child in ast.walk(statement)
-            )
-            and any(
-                isinstance(child, ast.Call)
-                and ast.unparse(child.func) == "self.rate_window.restart"
-                for statement in node.body
-                for child in ast.walk(statement)
-            )
-        ]
-        one(guards, "exact prepared-cache seek rate-window restart", path)
+        # Execute the data-positioning part of restore without loading torch tensors.
+        start = next(i for i, node in enumerate(restore.body)
+                     if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "self.replay_micro_batches")
+        for plane, prepared, expected in (("local", True, 0), ("local", False, 6), ("node-local-cache", False, 0)):
+            with self.subTest(plane=plane, prepared=prepared):
+                restarts = []
+                trainer = SimpleNamespace(
+                    begin={"prepared_stream": prepared}, parallelism={"data_plane": plane},
+                    resume={"step": 3, "checkpoint": {}}, gradient_accumulation_steps=2,
+                    rate_window=SimpleNamespace(restart=lambda: restarts.append(True)),
+                )
+                execute(restore.body[start:], path, {"self": trainer})
+                self.assertEqual(trainer.replay_total_micro_batches, expected)
+                self.assertEqual(restarts, [True] if expected == 0 else [])
+
+    def test_single_process_trains_prepared_micro_batch(self):
+        path = WORKERS["pytorch"]
+        tree = parse(path)
+        methods = [trainer_method(tree, name, path)
+                   for name in ("add_prepared_sequence", "finish_prepared_micro_batch")]
+        ns = execute(methods, path, {"os": os})
+        batches = []
+        trainer = SimpleNamespace(
+            begin={"prepared_stream": True}, distributed=False, world_size=1, rank=0,
+            sequence_length=3, tokenizer=SimpleNamespace(pad_id=0), batch_size=1, batch=[],
+            train_batch=lambda: batches.append(trainer.batch.copy()),
+        )
+        ns["add_prepared_sequence"](trainer, {
+            "ordinal": 8, "tokens": [5, 9, 2], "loss_mask": [False, True], "consumption": {"books": 1},
+        })
+        ns["finish_prepared_micro_batch"](trainer)
+        self.assertEqual(batches, [[([5, 9, 2, 0], [0.0, 1.0, 0.0], {"books": 1})]])
+        trainer.begin = {}
+        with self.assertRaises(ValueError):
+            ns["add_prepared_sequence"](trainer, {"ordinal": 9})
 
     def test_fresh_trainer_window_starts_at_launch(self):
         for name, path, tree in self.workers():

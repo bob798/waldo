@@ -7,9 +7,6 @@ package training
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,8 +15,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-
-	"github.com/openwaldo/waldo/internal/corpus"
 )
 
 var workerExitDrain = 5 * time.Second
@@ -187,7 +182,7 @@ func runWorkerCommand(ctx context.Context, label string, command *exec.Cmd, requ
 		return Observation{}, cacheErr
 	}
 	defer stopPreparedCache()
-	if request.Parallelism.DataPlane == DataPlaneNodeLocal {
+	if begin.usesPreparedStream() {
 		records = prefetchRecords(records)
 	}
 	exited := make(chan error, 1)
@@ -258,6 +253,12 @@ func defaultedTokenizer(spec TokenizerSpec) TokenizerSpec {
 	return spec
 }
 
+func (request Request) localPreparedStream() bool {
+	plan := request.Parallelism
+	local := plan.DataPlane == DataPlaneLocal || (plan.DataPlane == "" && plan.WorldSize <= 1)
+	return local && request.PreparedCacheDirectory != "" && validPreparedSHA256(request.RunBOMSHA256) && !request.EvaluateOnly
+}
+
 func workerBeginFromRequest(request Request) WorkerBegin {
 	tokenizer := defaultedTokenizer(request.Tokenizer)
 	begin := WorkerBegin{
@@ -268,21 +269,18 @@ func workerBeginFromRequest(request Request) WorkerBegin {
 		EvaluationSet: request.EvaluationSet, Tokenizer: tokenizer, DataNodeRank: request.DataNodeRank,
 		EvaluateOnly:           request.EvaluateOnly,
 		PreparedCacheDirectory: request.PreparedCacheDirectory, PreparedCacheMaxBytes: request.PreparedCacheMaxBytes,
-		PreparedBOMSHA256: request.RunBOMSHA256,
+		PreparedBOMSHA256: request.RunBOMSHA256, PreparedStream: request.localPreparedStream(),
 	}
-	identity, _ := json.Marshal(struct {
-		RunBOM       string                `json:"run_bom_sha256"`
-		Architecture string                `json:"architecture_sha256"`
-		Objective    string                `json:"objective"`
-		Conversation ConversationTransform `json:"conversation"`
-		Tokenizer    TokenizerSpec         `json:"tokenizer"`
-		Corpus       corpus.BOM            `json:"corpus_bom"`
-		Parameters   ResolvedParameters    `json:"parameters"`
-		Parallelism  Parallelism           `json:"parallelism"`
-		Evaluation   EvaluationSet         `json:"evaluation_set"`
-	}{request.RunBOMSHA256, request.ArchitectureSHA256, request.Objective, request.Conversation, tokenizer, request.BOM, request.Parameters, request.Parallelism, request.EvaluationSet})
-	sum := sha256.Sum256(identity)
-	begin.PreparedIdentity = hex.EncodeToString(sum[:])
+	key := preparedCacheKey{
+		RunBOM: request.RunBOMSHA256, Architecture: request.ArchitectureSHA256,
+		Objective: request.Objective, Conversation: request.Conversation, Tokenizer: tokenizer,
+		Corpus: request.BOM, Parameters: request.Parameters, Parallelism: request.Parallelism, Evaluation: request.EvaluationSet,
+	}
+	begin.PreparedIdentity = key.identity()
+	if begin.usesPreparedStream() && begin.PreparedCacheDirectory != "" {
+		begin.preparedKey = &key
+		begin.preparedPayloadID = key.payloadIdentity(request)
+	}
 	if request.Initialization != nil {
 		begin.Initialization = &WorkerInitialization{
 			SourceType:  request.Initialization.SourceType,
@@ -307,7 +305,7 @@ func workerBeginFromRequest(request Request) WorkerBegin {
 func tokenizedWorkerSources(request Request) (RecordSource, RecordSource, error) {
 	records, evaluationRecords := request.Records, request.EvaluationRecords
 	tokenizer := defaultedTokenizer(request.Tokenizer)
-	if request.PreTokenize || tokenizer.Name != "byte" || request.Objective == "assistant-response-modeling" || request.Conversation.Template != "" {
+	if request.PreTokenize || request.localPreparedStream() || tokenizer.Name != "byte" || request.Objective == "assistant-response-modeling" || request.Conversation.Template != "" {
 		_, codec, err := ResolveTokenizerSpec(tokenizer)
 		if err != nil {
 			return nil, nil, err
@@ -322,26 +320,25 @@ func tokenizedWorkerSources(request Request) (RecordSource, RecordSource, error)
 
 func startPreparedCacheBuilder(ctx context.Context, request Request, begin WorkerBegin) (WorkerBegin, func(), error) {
 	noop := func() {}
-	if begin.Parallelism.DataPlane != DataPlaneNodeLocal || begin.PreparedCacheDirectory == "" || begin.PreparedIdentity == "" {
+	if !begin.usesPreparedStream() || begin.PreparedCacheDirectory == "" || begin.PreparedIdentity == "" || begin.EvaluateOnly || (begin.Resume != nil && begin.Resume.Step == begin.Parameters.Steps) {
 		return begin, noop, nil
 	}
-	ready, err := preparedCacheReady(begin)
+	manifest, _, err := openPreparedCache(ctx, begin, false)
 	if err != nil {
 		return begin, noop, err
 	}
-	if begin.Resume != nil {
-		if request.Report != nil {
-			if ready {
-				request.Report(Event{Kind: "log", Message: fmt.Sprintf("verified compact prepared stream for checkpoint step %d; seeking directly to its indexed sequence boundary", begin.Resume.Step)})
-			} else {
-				request.Report(Event{Kind: "log", Message: fmt.Sprintf("no complete prepared stream is available for checkpoint step %d; deterministically replaying the input prefix", begin.Resume.Step)})
-			}
+	if begin.Resume != nil && request.Report != nil {
+		if manifest.Schema == 3 {
+			request.Report(Event{Kind: "log", Message: fmt.Sprintf("verified compact prepared stream for checkpoint step %d; seeking directly to its indexed sequence boundary", begin.Resume.Step)})
+		} else {
+			request.Report(Event{Kind: "log", Message: fmt.Sprintf("no indexed prepared stream is available for checkpoint step %d; deterministically replaying the input prefix", begin.Resume.Step)})
 		}
+	}
+	if manifest.Schema != 0 {
 		return begin, noop, nil
 	}
-	if ready {
-		return begin, noop, nil
-	}
+	// A previous time slice may have ended before the cache was committed.
+	// On a miss, build independently even while resuming an older checkpoint.
 	records, _, err := tokenizedWorkerSources(request)
 	if err != nil {
 		return begin, noop, err
@@ -350,7 +347,7 @@ func startPreparedCacheBuilder(ctx context.Context, request Request, begin Worke
 	cacheContext, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	if request.Report != nil {
-		request.Report(Event{Kind: "log", Message: "building a compact Run-BOM-bound prepared stream in parallel with GPU training for direct checkpoint resume"})
+		request.Report(Event{Kind: "log", Message: "building a compact Run-BOM-bound prepared stream in parallel with training for direct checkpoint resume"})
 	}
 	go func() {
 		defer close(done)
@@ -376,6 +373,8 @@ func startPreparedCacheBuilder(ctx context.Context, request Request, begin Worke
 	foreground.PreparedCacheMaxBytes = 0
 	foreground.PreparedIdentity = ""
 	foreground.PreparedBOMSHA256 = ""
+	foreground.preparedKey = nil
+	foreground.preparedPayloadID = ""
 	stop := func() {
 		cancel()
 		<-done
@@ -422,7 +421,7 @@ func runWorkerStreamJoin(ctx context.Context, label string, command *exec.Cmd, r
 				return
 			}
 			defer stopPreparedCache()
-			if request.Parallelism.DataPlane == DataPlaneNodeLocal {
+			if begin.usesPreparedStream() {
 				records = prefetchRecords(records)
 			}
 			writeErr := WriteWorkerInput(ctx, stdin, begin, records, evaluations)

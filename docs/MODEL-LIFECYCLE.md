@@ -169,13 +169,23 @@ optimizer state, runtime random state, and state metadata before reporting the
 checkpoint to WALDO. Repeating the exact `model train` command after Ctrl-C
 resumes the same run ID and immutable run BOM. WALDO verifies every checkpoint
 member, restores the pinned backend revision, positions the deterministic input
-stream at the saved step, and continues. For the multi-node node-local data
-plane, WALDO builds a compact, Run-BOM-bound prepared stream concurrently with
-the first GPU attempt. Its manifest indexes global ordinal ranges, allowing
-resume to skip chunks before `checkpoint step × global batch size` and verify
-only the suffix that will be consumed. Legacy or unavailable caches retain the
-deterministic prefix-replay fallback. `RUN.json`
-records each attempt. A changed corpus, epoch count, profile, backend, or
+stream at the saved step, and continues. For local PyTorch and node-local
+TorchTitan training with a configured cache, WALDO builds a compact,
+Run-BOM-bound prepared stream concurrently with training. Its manifest indexes
+global ordinal ranges. Resume skips chunks before
+`checkpoint step × global batch size` and verifies each suffix chunk before
+sending it to the worker. Without an indexed stream, WALDO positions the
+input by replaying the deterministic prefix. A missing cache can be rebuilt
+during the resumed attempt.
+
+A new run that changes only the base learning rate can reuse compatible
+compact chunks. WALDO verifies the entire source payload, hard-links its
+chunks and atomically publishes a separate manifest bound to the new Run BOM.
+An exact retry uses its own manifest. See
+[ADR 0092](adr/0092-prepared-stream-resume-and-reuse.md) for the eligibility
+checks and fallback behavior.
+
+`RUN.json` records each attempt. A changed corpus, epoch count, profile, backend, or
 execution environment is a new run rather than an unsafe resume.
 
 A compose's `checkpoint_every` saves by steps. On MLX,

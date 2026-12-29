@@ -719,7 +719,7 @@ class Trainer:
                             f"checkpoint step {self.resume['step']} restored on all {self.world_size} ranks; "
                             + (
                                 "positioning each node's deterministic input stream at the checkpoint boundary"
-                                if self.parallelism.get("data_plane") == "node-local-cache"
+                                if self.parallelism.get("data_plane") == "node-local-cache" or self.begin.get("prepared_stream")
                                 else "replaying the deterministic input stream"
                             )
                         ),
@@ -836,14 +836,15 @@ class Trainer:
                 self.train_batch()
 
     def add_prepared_sequence(self, sequence):
-        if not self.distributed:
-            raise ValueError("prepared rank sequence requires distributed training")
+        if not self.distributed and not self.begin.get("prepared_stream"):
+            raise ValueError("unexpected prepared sequence in record stream")
         ordinal = int(sequence["ordinal"])
-        local_world = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
-        node_rank = int(os.environ.get("GROUP_RANK", "0"))
         owner = ordinal % self.world_size
-        if owner // local_world != node_rank:
-            raise ValueError(f"prepared sequence {ordinal} was delivered to the wrong node")
+        if self.distributed:
+            local_world = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
+            node_rank = int(os.environ.get("GROUP_RANK", "0"))
+            if owner // local_world != node_rank:
+                raise ValueError(f"prepared sequence {ordinal} was delivered to the wrong node")
         if owner == self.rank:
             tokens = [int(token) for token in sequence["tokens"]]
             target_mask = [float(value) for value in sequence["loss_mask"]]
@@ -855,7 +856,7 @@ class Trainer:
             self.batch.append((padded, mask, sequence.get("consumption", {})))
 
     def finish_prepared_micro_batch(self):
-        if not self.distributed or len(self.batch) != self.batch_size:
+        if len(self.batch) != self.batch_size:
             raise ValueError(
                 f"rank {self.rank} assembled {len(self.batch)} prepared sequences; expected {self.batch_size}"
             )
@@ -1267,7 +1268,7 @@ class Trainer:
         else:
             self.consumed_by_corpus = state.get("consumption", {})
         self.replay_micro_batches = self.resume["step"] * self.gradient_accumulation_steps
-        if self.parallelism.get("data_plane") == "node-local-cache":
+        if self.parallelism.get("data_plane") == "node-local-cache" or self.begin.get("prepared_stream"):
             # WALDO's prepared stream starts at the exact checkpoint boundary,
             # so Python must not consume the already-trained prefix again.
             self.replay_micro_batches = 0

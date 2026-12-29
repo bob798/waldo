@@ -19,6 +19,8 @@ import (
 const WorkerProtocolSchema = 1
 
 type WorkerBegin struct {
+	preparedKey            *preparedCacheKey
+	preparedPayloadID      string
 	ModelID                string                `json:"model_id"`
 	RunID                  string                `json:"run_id"`
 	Stage                  string                `json:"stage"`
@@ -33,6 +35,7 @@ type WorkerBegin struct {
 	Resume                 *WorkerResume         `json:"resume,omitempty"`
 	DataNodeRank           int                   `json:"data_node_rank,omitempty"`
 	EvaluateOnly           bool                  `json:"evaluate_only,omitempty"`
+	PreparedStream         bool                  `json:"prepared_stream,omitempty"`
 	PreparedCacheDirectory string                `json:"-"`
 	PreparedCacheMaxBytes  int64                 `json:"-"`
 	PreparedIdentity       string                `json:"-"`
@@ -163,7 +166,7 @@ func writeWorkerInputUntil(ctx context.Context, output io.Writer, begin WorkerBe
 	if begin.EvaluateOnly || (begin.Resume != nil && begin.Resume.Step == begin.Parameters.Steps) {
 		return encoder.Encode(WorkerInputFrame{Kind: "end", Schema: WorkerProtocolSchema})
 	}
-	if begin.Parallelism.DataPlane == DataPlaneNodeLocal {
+	if begin.usesPreparedStream() {
 		if err := writePreparedSequences(ctx, encoder, begin, records, stopRecords); err != nil {
 			return err
 		}
@@ -184,12 +187,27 @@ func writeWorkerInputUntil(ctx context.Context, output io.Writer, begin WorkerBe
 	return encoder.Encode(WorkerInputFrame{Kind: "end", Schema: WorkerProtocolSchema})
 }
 
-func writePreparedSequences(ctx context.Context, encoder *json.Encoder, begin WorkerBegin, records RecordSource, stopRecords <-chan struct{}) error {
-	worldSize := begin.Parallelism.WorldSize
-	GPUsPerNode := begin.Parallelism.GPUsPerNode
-	if worldSize < 2 || GPUsPerNode < 1 || worldSize%GPUsPerNode != 0 || begin.DataNodeRank < 0 || begin.DataNodeRank >= worldSize/GPUsPerNode {
-		return fmt.Errorf("invalid node-local prepared-data topology")
+func (begin WorkerBegin) usesPreparedStream() bool {
+	return begin.PreparedStream || begin.Parallelism.DataPlane == DataPlaneNodeLocal
+}
+
+// Local PyTorch has no distributed placement. Keep its execution provenance
+// intact and supply the singleton dimensions only to the sequence cache.
+func (begin WorkerBegin) preparedTopology() (int, int) {
+	plan := begin.Parallelism
+	if begin.PreparedStream {
+		for _, size := range []int{plan.WorldSize, plan.GPUsPerNode, plan.Nodes} {
+			if size != 0 && size != 1 {
+				return 0, 0
+			}
+		}
+		return 1, 1
 	}
+	return plan.WorldSize, plan.GPUsPerNode
+}
+
+func writePreparedSequences(ctx context.Context, encoder *json.Encoder, begin WorkerBegin, records RecordSource, stopRecords <-chan struct{}) error {
+	worldSize, GPUsPerNode := begin.preparedTopology()
 	resumeSequences := int64(0)
 	if begin.Resume != nil {
 		var overflow bool
@@ -198,16 +216,25 @@ func writePreparedSequences(ctx context.Context, encoder *json.Encoder, begin Wo
 			return fmt.Errorf("prepared resume position overflows int64")
 		}
 	}
-	if begin.PreparedCacheDirectory != "" && begin.PreparedIdentity != "" {
-		replayed, err := replayPreparedSequences(begin.PreparedCacheDirectory, begin.PreparedIdentity, begin.PreparedBOMSHA256, begin.DataNodeRank, worldSize, GPUsPerNode, begin.Parameters.BatchSize/begin.Parameters.GradientAccumulation, begin.PreparedCacheMaxBytes, resumeSequences, encoder)
-		if err != nil {
-			return err
-		}
-		if replayed {
-			return nil
-		}
-	}
 	sequenceLength := int(begin.Parameters.SequenceLength)
+	manifest, cacheWriter, err := openPreparedCache(ctx, begin, true)
+	if err != nil {
+		return fmt.Errorf("prepared sequence cache: %w", err)
+	}
+	defer cacheWriter.Abort()
+	if encoder == nil && !cacheWriter.enabled {
+		// Another writer may have claimed or finished this build.
+		if manifest.Schema == 0 {
+			return fmt.Errorf("another writer owns the cache or the stream exceeds the configured byte limit")
+		}
+		return nil
+	}
+	if manifest.Schema == 3 {
+		return replayIndexedPreparedSequences(ctx, begin.preparedDirectory(), manifest, resumeSequences, encoder)
+	}
+	if manifest.Schema != 0 {
+		return replayLegacyPreparedSequences(ctx, begin.preparedDirectory(), manifest, resumeSequences, encoder)
+	}
 	globalMicroBatch := begin.Parameters.BatchSize / begin.Parameters.GradientAccumulation
 	targetSequences, overflow := multiplyInt64(begin.Parameters.Steps, begin.Parameters.BatchSize)
 	if overflow {
@@ -217,11 +244,6 @@ func writePreparedSequences(ctx context.Context, encoder *json.Encoder, begin Wo
 	var masks []bool
 	var corpora []string
 	ordinal := int64(0)
-	cacheWriter, err := newPreparedCacheWriter(begin.PreparedCacheDirectory, begin.PreparedIdentity, begin.PreparedBOMSHA256, begin.DataNodeRank, worldSize, GPUsPerNode, globalMicroBatch, begin.PreparedCacheMaxBytes)
-	if err != nil {
-		return err
-	}
-	defer cacheWriter.Abort()
 	emitSequence := func(piece []int, targetMask []bool, targetCorpora []string) error {
 		if !anyMask(targetMask) {
 			return nil
@@ -238,6 +260,9 @@ func writePreparedSequences(ctx context.Context, encoder *json.Encoder, begin Wo
 			sequence := PreparedSequence{Ordinal: ordinal, Tokens: append([]int(nil), piece...), LossMask: append([]bool(nil), targetMask...), Consumption: consumption}
 			if err := cacheWriter.Append(sequence); err != nil {
 				return err
+			}
+			if encoder == nil && !cacheWriter.enabled {
+				return errWorkerReachedTarget
 			}
 			if ordinal >= resumeSequences && encoder != nil {
 				if err := encoder.Encode(WorkerInputFrame{Kind: "sequence", Schema: WorkerProtocolSchema, Sequence: &sequence}); err != nil {
